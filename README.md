@@ -1,8 +1,12 @@
-<p align="center"><img src="Icon/icon_1024.png" width="160" alt="Ícone do SmoothScroll"></p>
+![SmoothScroll: a roda do seu mouse, suave como um trackpad](docs/capa.png)
 
 # SmoothScroll
 
 App de barra de menus para macOS que deixa suave a rolagem de mouses com roda comum (a roda "de cliques"). Trackpad e Magic Mouse ficam como estão, porque já rolam suave.
+
+## Veja a diferença
+
+![Animação: a roda comum pula em degraus, e com o SmoothScroll a página desliza](docs/demo.svg)
 
 ## Recursos
 
