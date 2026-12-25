@@ -1,25 +1,24 @@
 // SmoothScroll — rolagem suave para mouses com roda "de clique" no macOS.
 // Intercepta eventos de roda discretos (mouse comum), descarta o original e
 // reemite a rolagem em pixels, animada a cada frame. Trackpad e Magic Mouse
-// (eventos contínuos) passam direto, sem alteração.
+// (eventos contínuos) passam direto, sem alteração. A exceção é o Logi Options+,
+// que reenvia a roda comum como evento contínuo: esse também é suavizado.
 
 import Cocoa
+import IOKit.hid
+import IOKit.hidsystem
 import ServiceManagement
 
 // MARK: - Configurações
 
-enum Smoothness: Int, CaseIterable {
-    case low = 0, medium, high
-    var title: String { ["Baixa", "Média", "Alta"][rawValue] }
+/// Faixas dos controles deslizantes.
+enum Limits {
+    /// Pixels rolados por "clique" da roda.
+    static let distance = 20.0...300.0
     /// Constante de tempo da desaceleração (segundos).
-    var tau: Double { [0.06, 0.10, 0.16][rawValue] }
-}
-
-enum Speed: Int, CaseIterable {
-    case slow = 0, normal, fast
-    var title: String { ["Lenta", "Normal", "Rápida"][rawValue] }
-    /// Pixels por "clique" da roda.
-    var pixelsPerLine: Double { [40, 60, 90][rawValue] }
+    static let tau = 0.04...0.40
+    /// Velocidade do ponteiro, na mesma escala dos Ajustes do macOS.
+    static let pointer = 0.0...3.0
 }
 
 final class Settings {
@@ -38,13 +37,70 @@ final class Settings {
         get { d.object(forKey: "acceleration") as? Bool ?? true }
         set { d.set(newValue, forKey: "acceleration") }
     }
-    var smoothness: Smoothness {
-        get { Smoothness(rawValue: d.object(forKey: "smoothness") as? Int ?? 1) ?? .medium }
-        set { d.set(newValue.rawValue, forKey: "smoothness") }
+    /// Pixels por "clique" da roda.
+    var distance: Double {
+        get {
+            // Sem valor novo: aproveita a escolha da versão antiga (lenta/normal/rápida).
+            let v = d.object(forKey: "distance") as? Double
+                ?? Self.legacy(d.object(forKey: "speed"), [40, 60, 90])
+            return v.clamped(to: Limits.distance)
+        }
+        set { d.set(newValue.clamped(to: Limits.distance), forKey: "distance") }
     }
-    var speed: Speed {
-        get { Speed(rawValue: d.object(forKey: "speed") as? Int ?? 1) ?? .normal }
-        set { d.set(newValue.rawValue, forKey: "speed") }
+    /// Constante de tempo da desaceleração (segundos): maior = mais suave.
+    var tau: Double {
+        get {
+            let v = d.object(forKey: "tau") as? Double
+                ?? Self.legacy(d.object(forKey: "smoothness"), [0.06, 0.10, 0.16])
+            return v.clamped(to: Limits.tau)
+        }
+        set { d.set(newValue.clamped(to: Limits.tau), forKey: "tau") }
+    }
+
+    private static func legacy(_ value: Any?, _ options: [Double]) -> Double {
+        let i = value as? Int ?? 1
+        return options.indices.contains(i) ? options[i] : options[1]
+    }
+}
+
+extension Comparable {
+    func clamped(to r: ClosedRange<Self>) -> Self { min(max(self, r.lowerBound), r.upperBound) }
+}
+
+/// Converte um evento do Logi Options+ (em pixels) na distância a rolar.
+/// O Logi manda só ~13 px num clique lento e ~116 px por evento num giro rápido,
+/// com vários eventos a cada ~8 ms. O clique isolado rola a distância escolhida;
+/// no meio de um giro rápido o ganho é limitado, para a página não disparar.
+func logiDistance(pixels px: Double, inBurst: Bool, distance: Double) -> Double {
+    guard px != 0 else { return 0 }
+    let gain = min(distance / 90, 1.5)
+    let size = abs(px) * gain
+    return (inBurst ? size : max(size, distance)) * (px < 0 ? -1 : 1)
+}
+
+// MARK: - Sensibilidade do ponteiro
+
+/// Ajusta a velocidade do ponteiro do macOS. Vale para todos os mouses, não para o trackpad.
+enum PointerSpeed {
+    private static let client = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
+    private static let hidKey = "HIDMouseAcceleration" as CFString
+    private static let prefKey = "com.apple.mouse.scaling" as CFString
+
+    static var value: Double {
+        get {
+            let raw = IOHIDEventSystemClientCopyProperty(client, hidKey) as? Double
+            return ((raw ?? 65536) / 65536).clamped(to: Limits.pointer)
+        }
+        set {
+            let v = newValue.clamped(to: Limits.pointer)
+            // Vale na hora (número de ponto fixo 16.16)...
+            _ = IOHIDEventSystemClientSetProperty(client, hidKey, Int(v * 65536) as CFNumber)
+            // ...e fica salvo nos Ajustes do macOS para os próximos logins.
+            CFPreferencesSetValue(prefKey, v as CFNumber, kCFPreferencesAnyApplication,
+                                  kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+            CFPreferencesSynchronize(kCFPreferencesAnyApplication,
+                                     kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        }
     }
 }
 
@@ -62,6 +118,7 @@ final class ScrollEngine {
     private var lastWheelTime = 0.0
     private var lastWheelSign = 0.0
     private var streak = 0
+    private var lastLogiTime = 0.0
     private var timer: Timer?
     private var gestureActive = false
     private var flags: CGEventFlags = []
@@ -85,11 +142,33 @@ final class ScrollEngine {
         lastWheelTime = now
         lastWheelSign = sign
 
-        var mult = s.speed.pixelsPerLine
+        var mult = s.distance
         if s.acceleration { mult *= min(1.0 + Double(streak) * 0.25, 4.0) }
 
         pendingY += dy * mult
         pendingX += dx * mult
+        self.flags = flags
+        start()
+    }
+
+    /// Recebe rolagem já em pixels (Logi Options+). Não aplica a nossa
+    /// aceleração, porque o Logi envia muitos eventos e já acelera por conta própria.
+    func addPixels(_ dy: Double, _ dx: Double, flags: CGEventFlags) {
+        let s = Settings.shared
+        let now = CACurrentMediaTime()
+        let inBurst = now - lastLogiTime < 0.04
+        lastLogiTime = now
+
+        let sign = s.reverse ? -1.0 : 1.0
+        let dy = logiDistance(pixels: dy, inBurst: inBurst, distance: s.distance) * sign
+        let dx = logiDistance(pixels: dx, inBurst: inBurst, distance: s.distance) * sign
+
+        // Mudou de direção: cancela o que faltava rolar.
+        if dy * pendingY < 0 { pendingY = 0 }
+        if dx * pendingX < 0 { pendingX = 0 }
+
+        pendingY += dy
+        pendingX += dx
         self.flags = flags
         start()
     }
@@ -118,7 +197,7 @@ final class ScrollEngine {
         lastTick = now
 
         // Desaceleração exponencial: anda uma fração do que falta a cada frame.
-        let k = 1.0 - exp(-dt / Settings.shared.smoothness.tau)
+        let k = 1.0 - exp(-dt / Settings.shared.tau)
         var stepY = pendingY * k
         var stepX = pendingX * k
         pendingY -= stepY
@@ -154,6 +233,26 @@ final class ScrollEngine {
     }
 }
 
+// MARK: - Logi Options+
+
+/// Descobre se um evento foi enviado pelo agente do Logi Options+.
+enum LogiAgent {
+    private static var lastPID: pid_t = 0
+    private static var lastResult = false
+
+    static func isSource(of event: CGEvent) -> Bool {
+        let pid = pid_t(truncatingIfNeeded: event.getIntegerValueField(.eventSourceUnixProcessID))
+        guard pid > 0 else { return false } // 0 = veio direto do hardware
+        if pid != lastPID {
+            var path = [CChar](repeating: 0, count: 4096)
+            let ok = proc_pidpath(pid, &path, UInt32(path.count)) > 0
+            lastResult = ok && String(cString: path).hasSuffix("/logioptionsplus_agent")
+            lastPID = pid
+        }
+        return lastResult
+    }
+}
+
 // MARK: - Event tap
 
 var eventTap: CFMachPort?
@@ -174,9 +273,22 @@ func tapCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent,
     if event.getIntegerValueField(.eventSourceUserData) == kSyntheticMarker {
         return Unmanaged.passUnretained(event)
     }
-    // Trackpad / Magic Mouse: já são suaves, deixa passar.
     if event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0 {
-        return Unmanaged.passUnretained(event)
+        // Trackpad / Magic Mouse: já são suaves, deixa passar.
+        guard event.getIntegerValueField(.scrollWheelEventScrollPhase) == 0,
+              event.getIntegerValueField(.scrollWheelEventMomentumPhase) == 0,
+              LogiAgent.isSource(of: event)
+        else { return Unmanaged.passUnretained(event) }
+
+        // Logi Options+: roda comum reenviada como contínua, já em pixels.
+        var py = Double(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))
+        var px = Double(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2))
+        // Só horizontal = roda do polegar: deixa passar.
+        if py == 0 { return Unmanaged.passUnretained(event) }
+        if event.flags.contains(.maskShift) && px == 0 { px = py; py = 0 }
+
+        ScrollEngine.shared.addPixels(py, px, flags: event.flags)
+        return nil
     }
 
     var dy = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis1))
@@ -205,9 +317,53 @@ func installTap() -> Bool {
 
 // MARK: - App / menu
 
+/// Item de menu com controle deslizante, no estilo do volume do Mac.
+final class SliderView: NSView {
+    private let valueLabel = NSTextField(labelWithString: "")
+    private let format: (Double) -> String
+    private let onChange: (Double) -> Void
+
+    init(title: String, icons: (String, String), range: ClosedRange<Double>, value: Double,
+         format: @escaping (Double) -> String, onChange: @escaping (Double) -> Void) {
+        self.format = format
+        self.onChange = onChange
+        super.init(frame: NSRect(x: 0, y: 0, width: 260, height: 52))
+
+        let label = NSTextField(labelWithString: title)
+        label.font = .menuFont(ofSize: 0)
+        label.frame = NSRect(x: 22, y: 28, width: 170, height: 18)
+        valueLabel.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        valueLabel.textColor = .secondaryLabelColor
+        valueLabel.alignment = .right
+        valueLabel.frame = NSRect(x: 192, y: 28, width: 50, height: 18)
+        valueLabel.stringValue = format(value)
+
+        let slider = NSSlider(value: value, minValue: range.lowerBound, maxValue: range.upperBound,
+                              target: self, action: #selector(changed(_:)))
+        slider.isContinuous = true
+        slider.setAccessibilityLabel(title)
+        slider.frame = NSRect(x: 42, y: 5, width: 180, height: 20)
+
+        for v in [label, valueLabel, slider] { addSubview(v) }
+        for (name, x) in [(icons.0, 22.0), (icons.1, 228.0)] {
+            let icon = NSImageView(frame: NSRect(x: x, y: 8, width: 14, height: 14))
+            icon.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+            icon.contentTintColor = .secondaryLabelColor
+            addSubview(icon)
+        }
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func changed(_ slider: NSSlider) {
+        valueLabel.stringValue = format(slider.doubleValue)
+        onChange(slider.doubleValue)
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
     var permissionTimer: Timer?
+    var testWindow: MouseTestWindow?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -249,22 +405,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         m.addItem(item("Aceleração", #selector(toggleAccel), s.acceleration))
         m.addItem(.separator())
 
-        let sm = NSMenu()
-        for v in Smoothness.allCases {
-            let i = item(v.title, #selector(setSmoothness(_:)), s.smoothness == v)
-            i.tag = v.rawValue; sm.addItem(i)
-        }
-        let smItem = NSMenuItem(title: "Suavidade", action: nil, keyEquivalent: "")
-        smItem.submenu = sm; m.addItem(smItem)
-
-        let sp = NSMenu()
-        for v in Speed.allCases {
-            let i = item(v.title, #selector(setSpeed(_:)), s.speed == v)
-            i.tag = v.rawValue; sp.addItem(i)
-        }
-        let spItem = NSMenuItem(title: "Velocidade", action: nil, keyEquivalent: "")
-        spItem.submenu = sp; m.addItem(spItem)
-
+        m.addItem(sliderItem("Distância por clique", ("minus", "plus"), Limits.distance, s.distance,
+                             { "\(Int($0.rounded())) px" }) { Settings.shared.distance = $0 })
+        m.addItem(sliderItem("Suavidade", ("minus", "plus"), Limits.tau, s.tau, {
+            let r = Limits.tau
+            return "\(Int((($0 - r.lowerBound) / (r.upperBound - r.lowerBound) * 100).rounded()))%"
+        }) { Settings.shared.tau = $0 })
+        m.addItem(.separator())
+        m.addItem(sliderItem("Sensibilidade do ponteiro", ("tortoise", "hare"), Limits.pointer, PointerSpeed.value,
+                             { "\(Int(($0 / Limits.pointer.upperBound * 100).rounded()))%" }) { PointerSpeed.value = $0 })
+        let test = NSMenuItem(title: "Testar botões e polling rate…", action: #selector(openTests), keyEquivalent: "")
+        test.target = self
+        m.addItem(test)
         m.addItem(.separator())
         m.addItem(item("Abrir ao iniciar sessão", #selector(toggleLogin),
                        SMAppService.mainApp.status == .enabled))
@@ -282,11 +434,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return i
     }
 
+    private func sliderItem(_ title: String, _ icons: (String, String), _ range: ClosedRange<Double>,
+                            _ value: Double, _ format: @escaping (Double) -> String,
+                            _ onChange: @escaping (Double) -> Void) -> NSMenuItem {
+        let i = NSMenuItem()
+        i.view = SliderView(title: title, icons: icons, range: range, value: value,
+                            format: format, onChange: onChange)
+        return i
+    }
+
+    @objc func openTests() {
+        let w = testWindow ?? MouseTestWindow()
+        testWindow = w
+        w.show()
+    }
+
     @objc func toggleEnabled() { Settings.shared.enabled.toggle(); rebuildMenu() }
     @objc func toggleReverse() { Settings.shared.reverse.toggle(); rebuildMenu() }
     @objc func toggleAccel() { Settings.shared.acceleration.toggle(); rebuildMenu() }
-    @objc func setSmoothness(_ s: NSMenuItem) { Settings.shared.smoothness = Smoothness(rawValue: s.tag)!; rebuildMenu() }
-    @objc func setSpeed(_ s: NSMenuItem) { Settings.shared.speed = Speed(rawValue: s.tag)!; rebuildMenu() }
 
     @objc func toggleLogin() {
         do {

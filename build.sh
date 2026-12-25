@@ -23,7 +23,7 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 
 swiftc -O -target arm64-apple-macos13 \
   -framework Cocoa -framework ServiceManagement \
-  Sources/main.swift -o "$APP/Contents/MacOS/SmoothScroll"
+  Sources/*.swift -o "$APP/Contents/MacOS/SmoothScroll"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -35,15 +35,20 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>SmoothScroll</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.1</string>
-  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>1.3.1</string>
+  <key>CFBundleVersion</key><string>5</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
 </dict>
 </plist>
 PLIST
 
-codesign --force --sign - "$APP"
+# Com o certificado local, o macOS reconhece o app entre versões e mantém as
+# permissões. Sem ele, assina ad-hoc (as permissões se perdem a cada build).
+CERT="SmoothScroll Local Signing"
+IDENTITY=$(security find-identity -p codesigning | awk -v n="\"$CERT\"" 'index($0, n) {print $2; exit}')
+[[ -n "$IDENTITY" ]] || echo "Aviso: certificado \"$CERT\" não encontrado; assinando ad-hoc."
+codesign --force --sign "${IDENTITY:--}" "$APP"
 
 # Instala: fecha a versão aberta, substitui e abre de novo.
 pkill -x SmoothScroll 2>/dev/null || true

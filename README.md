@@ -12,7 +12,9 @@ App de barra de menus para macOS que deixa suave a rolagem de mouses com roda co
 
 - Rolagem suave, com desaceleração gradual
 - Aceleração: girar a roda rápido rola mais longe
-- Suavidade e velocidade ajustáveis (baixa/média/alta e lenta/normal/rápida)
+- Distância por clique (20 a 300 pixels) e suavidade ajustáveis em controles deslizantes
+- Sensibilidade do ponteiro para mouses (a mesma dos Ajustes do macOS)
+- Janela de teste que identifica os botões e mede o polling rate direto do mouse, sem o limite dos navegadores
 - Opção para inverter a direção
 - Shift + roda rola na horizontal
 - Opção para abrir ao iniciar sessão
@@ -41,10 +43,12 @@ Em **Ajustes > Privacidade e Segurança**, ative o SmoothScroll em:
 
 Depois saia do app pelo menu e abra de novo.
 
-O app é assinado localmente (ad-hoc). Por isso, cada vez que ele for recompilado, pode ser preciso conceder as permissões de novo.
+O `build.sh` assina o app com o certificado local `SmoothScroll Local Signing`, se ele existir nas Chaves, e assim o macOS mantém as permissões entre versões. Sem o certificado, a assinatura é ad-hoc, e é preciso remover e adicionar o app nas duas listas a cada compilação.
 
 ## Como funciona
 
 Um `CGEventTap` intercepta os eventos discretos da roda e descarta o original. No lugar dele, o app gera eventos de rolagem em pixels a cerca de 120 Hz, com desaceleração exponencial. Os eventos contínuos (trackpad e Magic Mouse) passam direto, sem alteração.
 
-Todo o código está em [`Sources/main.swift`](Sources/main.swift).
+O Logi Options+ reenvia a roda dos mouses Logitech como evento contínuo. O SmoothScroll reconhece esses eventos pelo processo de origem e também os suaviza, então os dois podem ficar abertos juntos.
+
+O código está em [`Sources/main.swift`](Sources/main.swift) e a janela de testes em [`Sources/MouseTests.swift`](Sources/MouseTests.swift).
